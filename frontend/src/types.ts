@@ -63,6 +63,7 @@ export interface SessionSummary {
   language: string
   translate?: boolean
   interview?: boolean
+  imported?: string | null // file name, when transcribed from a file instead of recorded
   output_path: string | null
   has_audio: boolean
   error: string | null

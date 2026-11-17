@@ -20,6 +20,42 @@ async function req<T>(method: string, path: string, body?: unknown): Promise<T> 
 }
 
 const enc = encodeURIComponent
+
+export interface ImportOptions {
+  language?: string
+  translate?: boolean
+  backend?: string
+  vocab_sets?: string[]
+  mic_speakers?: number | 'auto'
+}
+
+/** Upload a recording (the body is the file itself); XHR rather than fetch, for upload progress. */
+function upload(file: File, opts: ImportOptions, onProgress?: (fraction: number) => void): Promise<SessionSummary> {
+  const q = new URLSearchParams({ filename: file.name, recorded: String(file.lastModified || 0) })
+  if (opts.language) q.set('language', opts.language)
+  if (opts.translate !== undefined) q.set('translate', String(opts.translate))
+  if (opts.backend) q.set('backend', opts.backend)
+  if (opts.vocab_sets) q.set('vocab_sets', opts.vocab_sets.join(','))
+  if (opts.mic_speakers !== undefined) q.set('mic_speakers', String(opts.mic_speakers))
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest()
+    x.open('POST', `/sessions/import?${q}`)
+    x.setRequestHeader('Content-Type', 'application/octet-stream')
+    x.upload.onprogress = (e) => e.lengthComputable && onProgress?.(e.loaded / e.total)
+    x.onload = () => {
+      let data: { detail?: unknown } | null = null
+      try {
+        data = JSON.parse(x.responseText)
+      } catch {
+        /* not JSON */
+      }
+      if (x.status >= 200 && x.status < 300 && data) resolve(data as SessionSummary)
+      else reject(new Error(typeof data?.detail === 'string' ? data.detail : x.statusText || `Upload failed (${x.status})`))
+    }
+    x.onerror = () => reject(new Error('The upload failed. Is Aku still running?'))
+    x.send(file)
+  })
+}
 type Track = 'system' | 'mic'
 
 export const api = {
@@ -29,6 +65,7 @@ export const api = {
   session: (id: string) => req<SessionDetail>('GET', `/sessions/${enc(id)}`),
   start: (body: Partial<Sources> & { backend?: string; vocab_sets?: string[]; language?: string; translate?: boolean; interview?: boolean }) =>
     req<SessionSummary>('POST', '/sessions', body),
+  importRecording: upload,
   stop: (id: string, speakers: number | 'auto', mic_speakers: number | 'auto' = 'auto') =>
     req<SessionSummary>('POST', `/sessions/${enc(id)}/stop`, { speakers, mic_speakers }),
   liveSpeakers: (id: string, speakers: number | 'auto', track: Track = 'system') =>

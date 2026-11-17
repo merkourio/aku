@@ -18,7 +18,7 @@ from .. import config, diarize
 from ..asr import cloud_diarize
 from ..asr.base import Backend, spread_words
 from ..asr.live import LanguagePicker, Segment, Transcriber, transcribe_file
-from ..audio import pipewire, wav
+from ..audio import decode, pipewire, wav
 from ..audio.capture import Capture, record_clip
 from ..config import SAMPLE_RATE as SR
 from ..diarize import voiceprints
@@ -141,6 +141,8 @@ class Manager:
         self._heavy = threading.Lock()  # one GPU/CPU-heavy job at a time
         config.ensure_dirs()
         self.mark_interrupted()
+        for left in config.sessions_dir().glob(".upload-*"):  # an upload cut off when Aku last quit
+            left.unlink(missing_ok=True)
 
     # -- helpers ---------------------------------------------------------------
 
@@ -218,6 +220,7 @@ class Manager:
             "language": meta.get("language") or "en",
             "translate": meta.get("translate", True),
             "interview": bool(meta.get("interview")),
+            "imported": meta.get("imported"),  # file name, when transcribed from a file instead of recorded
             "output_path": meta.get("output_path"),
             "has_audio": session.has_audio,
             "error": meta.get("error"),
@@ -1011,6 +1014,99 @@ class Manager:
             self._notify("Recording recovered", "Open Aku to name the speakers.")
 
         self._run_job(session, "recover", work, on_error_status="error")
+        return self.summary(session)
+
+    # -- a recording made elsewhere -------------------------------------------------------------------
+
+    def import_recording(
+        self,
+        upload: Path,
+        filename: str = "",
+        language: str | None = None,
+        backend: str | None = None,
+        vocab_sets: list[str] | None = None,
+        translate: bool | None = None,
+        mic_speakers="auto",
+        recorded: datetime | None = None,
+    ) -> dict:
+        """Transcribe an audio or video file as an interview: everyone in it shares one "microphone".
+
+        The file becomes the mic track (the computer-audio track is silence, as in an interview without
+        computer audio), then it goes through the same steps as a recording after Stop. The upload is
+        moved into the session folder and removed once it is decoded. Recording defaults are not changed.
+        """
+        upload = Path(upload)
+        try:
+            with self._lock:
+                if self.active:
+                    raise Busy("Stop the current recording first.")
+                if self.enrolling:
+                    raise Busy("Aku is recording your voice sample. Try again in a moment.")
+            settings = self._settings()
+            kind = backend or settings["backend"]
+            if kind not in ("local", "cloud"):
+                raise Invalid('backend must be "local" or "cloud"')
+            sets = settings["active_vocab_sets"] if vocab_sets is None else list(vocab_sets)
+            language = parse_language(language or settings["language"])
+            translate = bool(settings["translate"] if translate is None else translate)
+            people = parse_speakers(mic_speakers)
+            seconds = decode.probe(upload)  # refuse a file that is not audio before making a session for it
+            # the decoded WAV takes about 115 MB per hour
+            if config.free_bytes(config.sessions_dir()) < START_MIN_FREE + int(seconds * SR * 2):
+                raise Invalid("Not enough disk space left for this recording. Free some space first.")
+            be = self.make_backend(kind)
+        except Exception:
+            upload.unlink(missing_ok=True)
+            raise
+        session = new_session()
+        name = Path(filename).name or upload.name
+        original = session.dir / f"original{Path(name).suffix.lower()[:10]}"
+        shutil.move(upload, original)
+        user = settings["user_name"] or "Me"
+        session.update(
+            id=session.id, created=(recorded or datetime.now()).astimezone().isoformat(timespec="seconds"),
+            status="processing", title="", duration=round(seconds, 2), backend=kind, backend_name=be.name,
+            vocab_sets=sets, language=language, user_name=user, interview=True, translate=translate,
+            sources={"input": None, "output": None, "scope": "none", "apps": []},
+            speakers_requested="auto", mic_speakers_requested=people or "auto", imported=name,
+        )
+        log.info("importing %s as session %s (%.0fs, %s, language %s)", name, session.id, seconds, be.name, language)
+        self._emit_session(session)
+
+        def work(job: Job) -> None:
+            self._step(job, "Reading the recording", 0.0)
+            part = session.dir / "mic.wav.part"
+            frames = decode.decode(original, part, seconds, lambda p: self._step(job, "Reading the recording", p))
+            decode.silent_wav(session.system, frames)
+            part.replace(session.mic)
+            original.unlink(missing_ok=True)
+            session.update(duration=round(frames / SR, 2))
+            prompt = prompt_maker(sets)
+            picker = LanguagePicker(language, translate)
+            next_id = 1
+
+            def add(seg: Segment) -> None:
+                nonlocal next_id
+                seg.id = next_id
+                next_id += 1
+                session.append_segment(seg)
+
+            errors: list[str] = []
+            try:
+                if hasattr(be, "start"):
+                    self._step(job, "Loading model")
+                    be.start()
+                transcribe_file(session.mic, "mic", be, add, prompt, picker,
+                                progress=lambda p: self._step(job, "Transcribing", p), on_error=errors.append)
+            finally:
+                be.close()
+            if errors and next_id == 1:
+                raise RuntimeError(errors[0])
+            self._diarize_and_merge(session, job)
+            session.update(status="naming", error=errors[0] if errors else None)
+            self._notify("Transcript ready", "Open Aku to name the speakers.")
+
+        self._run_job(session, "import", work, on_error_status="error")
         return self.summary(session)
 
     def shutdown(self) -> None:

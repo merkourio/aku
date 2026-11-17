@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Transcribe a recording you already have (an audio or video file, for example
+  from a phone) in interview mode: "Transcribe a recording you already have" on
+  the Record screen, `aku import FILE`, or `POST /sessions/import`. Reads any
+  format FFmpeg reads; without FFmpeg, WAV, FLAC, Ogg and MP3.
+- Untitled interview transcripts are titled "Interview …" instead of "Call …".
+
 ## 0.2.0 — 2026-11-13
 
 Initial public release: local call transcription, interview mode, live speaker

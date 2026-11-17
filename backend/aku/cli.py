@@ -221,6 +221,36 @@ def cmd_record(args) -> None:
     print(f"\nSaved: {final['output_path']}")
 
 
+def cmd_import(args) -> None:
+    """Upload a recording to the running service; it is transcribed as an interview."""
+    import httpx
+
+    path = Path(args.file).expanduser()
+    if not path.is_file():
+        sys.exit(f"No such file: {path}")
+    params = {"filename": path.name, "mic_speakers": args.people or "auto", "recorded": int(path.stat().st_mtime * 1000)}
+    if args.language:
+        params["language"] = args.language
+    if args.backend:
+        params["backend"] = args.backend
+    if args.as_spoken:
+        params["translate"] = "false"
+    try:
+        with open(path, "rb") as f:
+            r = httpx.post(base_url() + "/sessions/import", params=params, content=f,
+                           headers={"Content-Length": str(path.stat().st_size)}, timeout=httpx.Timeout(60, write=None))
+    except httpx.ConnectError:
+        sys.exit("Aku is not running. Start it with:  aku serve")
+    if r.status_code >= 400:
+        try:
+            sys.exit(f"Aku: {r.json().get('detail', r.text)}")
+        except ValueError:
+            sys.exit(f"Aku: {r.text}")
+    sid = r.json()["id"]
+    print(f"Transcribing {path.name} in interview mode. Name the speakers in Aku when it is done:")
+    print(f"  {base_url()}/#/sessions/{sid}")
+
+
 def cmd_enrol(args) -> None:
     """Teach Aku the owner's voice, so interview mode knows who at the microphone is you."""
     from .diarize import voiceprints
@@ -385,6 +415,14 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--title")
     p.add_argument("--out", help="output folder (default from settings)")
     p.set_defaults(fn=cmd_record)
+
+    p = sub.add_parser("import", help="transcribe an audio or video file you already have, in interview mode")
+    p.add_argument("file")
+    p.add_argument("--people", help='"auto" or the number of people speaking in it, you included')
+    p.add_argument("--language", help='language code such as en or da, or "auto" (default: your last choice)')
+    p.add_argument("--as-spoken", action="store_true", help="keep other languages as they are spoken")
+    p.add_argument("--backend", choices=["local", "cloud"])
+    p.set_defaults(fn=cmd_import)
 
     p = sub.add_parser("enrol", help="record your own voice once, so interview mode knows which speaker is you")
     p.add_argument("--seconds", type=float, default=30)

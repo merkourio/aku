@@ -186,7 +186,7 @@ async function saveFix() {
         <div class="grow">
           <h1>{{ detail.title || (detail.interview ? 'Untitled interview' : 'Untitled call') }}</h1>
           <p class="muted small">
-            {{ when(detail.created) }} · {{ clock(detail.duration) }} · {{ languageName }} · {{ detail.improved_with ?? detail.backend }}{{ detail.translate === false && detail.language !== 'auto' ? ' · other languages as spoken' : '' }}{{ detail.interview ? ' · interview' : '' }}
+            {{ when(detail.created) }} · {{ clock(detail.duration) }} · {{ languageName }} · {{ detail.improved_with ?? detail.backend }}{{ detail.translate === false && detail.language !== 'auto' ? ' · other languages as spoken' : '' }}{{ detail.interview ? ' · interview' : '' }}{{ detail.imported ? ` · from ${detail.imported}` : '' }}
           </p>
         </div>
         <span class="badge" :class="detail.status">{{ statusLabel[detail.status] ?? detail.status }}</span>

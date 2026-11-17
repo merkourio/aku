@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import tempfile
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -171,6 +173,42 @@ def create_app(manager: Manager | None = None, port: int | None = None, tray: bo
                 if key in body.model_fields_set and getattr(body, key) is None:
                     sources[key] = None
         return manager.start(sources, body.backend, body.vocab_sets, body.language, body.interview, body.translate)
+
+    @app.post("/sessions/import")
+    async def import_recording(
+        request: Request, filename: str = "", language: str | None = None, backend: str | None = None,
+        translate: bool | None = None, mic_speakers: str = "auto", vocab_sets: str | None = None,
+        recorded: float | None = None,
+    ):
+        """The request body is the file itself. Answers once it is stored; processing continues as a job.
+
+        vocab_sets: comma-separated names (default: the active ones). recorded: when it was recorded, in ms since 1970.
+        """
+        sets = None if vocab_sets is None else [v for v in vocab_sets.split(",") if v]
+        try:
+            when = datetime.fromtimestamp(recorded / 1000) if recorded and recorded > 0 else None
+        except (OverflowError, OSError, ValueError):
+            when = None
+        root = config.sessions_dir()
+        root.mkdir(parents=True, exist_ok=True)
+        size = int(request.headers.get("content-length") or 0)
+        if size and size > config.free_bytes(root) - 500 * 1024 * 1024:
+            raise Invalid("Not enough disk space left for this file.")
+        fd, name = tempfile.mkstemp(prefix=".upload-", dir=root)  # same disk as the sessions: moved, not copied
+        upload = Path(name)
+        try:
+            with open(fd, "wb") as f:
+                async for chunk in request.stream():
+                    f.write(chunk)
+        except BaseException:
+            upload.unlink(missing_ok=True)
+            raise
+        if upload.stat().st_size == 0:
+            upload.unlink(missing_ok=True)
+            raise Invalid("The file is empty.")
+        return await asyncio.to_thread(
+            manager.import_recording, upload, filename, language, backend, sets, translate, mic_speakers, when,
+        )
 
     @app.get("/sessions")
     def sessions():

@@ -79,6 +79,8 @@ For an interview in the same room, where everyone talks into one microphone.
 
 Interview mode is chosen per recording and is never remembered: the hotkey and the next recording are a normal call again.
 
+**A recording you already have** (for example from your phone): at the bottom of **Record**, under **Transcribe a recording you already have**, pick the file, set the number of people speaking in it if you know it, and press **Transcribe this recording**. Aku handles it like an interview, using the language, transcription engine and vocabulary chosen above. Any audio or video file FFmpeg can read works; without FFmpeg, WAV, FLAC, Ogg and MP3. In a terminal: `aku import FILE --people 3`.
+
 Expect more mistakes than on a call. A laptop microphone hears the room, and when two people talk at once only one of them gets the words. An external microphone placed between the speakers helps a lot.
 
 ### Language

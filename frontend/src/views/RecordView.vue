@@ -110,6 +110,34 @@ async function stop() {
   if (done) void router.push(`/sessions/${id}`)
 }
 
+// A recording made elsewhere (a phone, a video call): transcribed as an interview.
+const file = ref<File | null>(null)
+const filePeople = ref<number | 'auto'>('auto')
+const uploaded = ref<number | null>(null) // upload progress, 0..1, while uploading
+
+function pick(e: Event) {
+  file.value = (e.target as HTMLInputElement).files?.[0] ?? null
+}
+
+async function importFile() {
+  const f = file.value
+  if (!f) return
+  uploaded.value = 0
+  const s = await aku.run(() =>
+    api.importRecording(
+      f,
+      { language: language.value, translate: translate.value, backend: backend.value, vocab_sets: activeSets.value, mic_speakers: filePeople.value },
+      (p) => (uploaded.value = p),
+    ),
+  )
+  uploaded.value = null
+  if (s) void router.push(`/sessions/${s.id}`)
+}
+
+function size(bytes: number): string {
+  return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`
+}
+
 function level(track: string): string {
   // perceptual-ish: quiet speech should still move the meter
   const v = aku.status.levels[track] ?? 0
@@ -207,6 +235,31 @@ function level(track: string): string {
       <p class="muted small" style="text-align: center; margin-top: 10px">
         Tell the people {{ interview ? 'in the room' : 'on the call' }} that you are recording.
       </p>
+
+      <div class="panel stack" style="margin-top: 32px">
+        <h2 style="margin: 0">Transcribe a recording you already have</h2>
+        <p class="muted small" style="margin: 0">
+          An audio or video file, for example an interview recorded on your phone. Aku handles it like interview mode:
+          it tells the voices apart and you name them afterwards. It uses the language, transcription and vocabulary
+          chosen above.
+        </p>
+        <input type="file" accept="audio/*,video/*,.m4a,.mp3,.wav,.flac,.ogg,.opus,.webm,.mp4,.mkv" :disabled="uploaded !== null" @change="pick" />
+        <label class="field" style="flex-direction: row; align-items: center; gap: 8px">
+          People speaking in it, you included
+          <select v-model="filePeople" style="width: auto" :disabled="uploaded !== null">
+            <option value="auto">Detect</option>
+            <option v-for="n in 8" :key="n" :value="n">{{ n }}</option>
+          </select>
+        </label>
+        <div v-if="uploaded !== null">
+          <div class="small muted">Uploading {{ file?.name }}… {{ Math.round(uploaded * 100) }}%</div>
+          <div class="bar" style="margin-top: 4px"><i :style="{ width: `${Math.round(uploaded * 100)}%` }" /></div>
+        </div>
+        <div class="row">
+          <button :disabled="!file || uploaded !== null || !ready || !!needsKey" @click="importFile">Transcribe this recording</button>
+          <span v-if="file" class="muted small">{{ file.name }} · {{ size(file.size) }}</span>
+        </div>
+      </div>
     </template>
 
     <template v-else>
