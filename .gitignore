@@ -29,6 +29,6 @@ backend/aku/static/
 *.webm
 *.log
 settings.json
-sessions/
-recordings/
-captures/
+/sessions/
+/recordings/
+/captures/
