@@ -14,7 +14,7 @@ from aku.asr.base import Word
 from aku.asr.chunker import Chunk
 from aku.asr.live import Transcriber
 from aku.audio import wav
-from aku.audio.capture import SR, ClockedTrack
+from aku.audio.capture import SR, ClockedTrack, SessionClock
 from aku.events import EventBus
 from aku.sessions import manager as manager_module
 from aku.sessions.manager import Invalid, Manager
@@ -113,7 +113,7 @@ def test_errors_shown_to_the_user_are_also_logged(caplog):
 
 class FakeTrack:
     def __init__(self):
-        self.listeners, self.level, self.error = [], 0.1, None
+        self.listeners, self.on_pause, self.level, self.error = [], [], 0.1, None
         self.wav = SimpleNamespace(flush=lambda: None)
 
 
@@ -124,8 +124,9 @@ class FakeCapture:
         if FakeCapture.explode:
             raise RuntimeError("PipeWire is not running")
         self.mic, self.system = FakeTrack(), FakeTrack()
-        self.warnings, self.problem = [], None
-        self.t0 = time.monotonic()
+        self.warnings, self.problem, self.pauses = [], None, []
+        self.clock = SessionClock()
+        self.t0 = self.clock()
         for name in ("mic", "system"):
             w = wav.WavWriter(Path(session_dir) / f"{name}.wav")
             w.write(np.zeros(SR, dtype=np.int16))
@@ -134,10 +135,32 @@ class FakeCapture:
     tracks = property(lambda self: {"mic": self.mic, "system": self.system})
     failed = property(lambda self: self.problem)
 
+    paused = property(lambda self: self.clock.paused)
+
     def start(self): pass
-    def elapsed(self): return time.monotonic() - self.t0
+    def elapsed(self): return self.clock() - self.t0
+
+    def pause(self):
+        if not self.clock.pause():
+            return False
+        for t in self.tracks.values():
+            for fn in t.on_pause:
+                fn()
+        self.pauses.append({"at": round(self.elapsed(), 2), "seconds": None})
+        return True
+
+    def resume(self):
+        length = self.clock.resume()
+        if length is None:
+            return False
+        self.pauses[-1]["seconds"] = round(length, 2)
+        return True
+
     def stop(self): return self.elapsed()
     def errors(self): return {}
+
+
+flushed: list[str] = []  # tracks whose chunker was asked to close its open chunk
 
 
 @pytest.fixture
@@ -145,7 +168,9 @@ def m(monkeypatch):
     FakeCapture.explode = False
     config.save_settings({"live_diarization": False})
     monkeypatch.setattr(manager_module, "Capture", FakeCapture)
-    monkeypatch.setattr(Transcriber, "chunker", lambda self, track: SimpleNamespace(feed=lambda pcm, start=None: None))
+    flushed.clear()
+    monkeypatch.setattr(Transcriber, "chunker", lambda self, track: SimpleNamespace(
+        feed=lambda pcm, start=None: None, flush=lambda: flushed.append(track)))
     mgr = Manager()
     monkeypatch.setattr(mgr, "make_backend", lambda *a, **k: SimpleNamespace(name="fake", close=lambda: None))
     return mgr
@@ -214,3 +239,79 @@ def test_no_recording_starts_on_a_nearly_full_disk(m, monkeypatch):
     with pytest.raises(Invalid, match="100 MB of disk space left"):
         m.start()
     assert all_sessions() == []
+
+
+def test_an_interview_can_start_with_the_number_of_people_known(m):
+    sid = m.start(interview=True, mic_speakers=3)["id"]
+    assert m.status()["live"]["mic"]["speakers"] == 3  # holds from the first second
+    m.stop(sid)
+    m.wait(sid)
+    assert m.detail(sid)["mic_speakers_requested"] == 3  # and for the pass after Stop
+
+
+def test_a_normal_call_ignores_a_count_for_the_microphone(m):
+    sid = m.start(mic_speakers=3)["id"]
+    assert m.status()["live"]["mic"] is None
+    m.stop(sid)
+    m.wait(sid)
+    assert m.detail(sid)["mic_speakers_requested"] == "auto"
+
+
+def test_pause_and_resume_a_recording(m):
+    events = []
+    m.bus.subscribe(events.append)
+    sid = m.start()["id"]
+    assert m.status()["paused"] is False
+    st = m.pause(sid)
+    assert st["paused"] and st["recording"]
+    assert sorted(flushed) == ["mic", "system"]  # what was said before the pause goes to transcription
+    assert m.pause(sid)["paused"]  # pausing twice is harmless
+    assert len(m.session(sid).meta["pauses"]) == 1
+    time.sleep(0.3)
+    assert m.status()["elapsed"] < 0.3 and m.status()["paused_for"] >= 0.2
+    assert not m.resume(sid)["paused"]
+    assert m.toggle_pause(sid)["paused"]
+    assert not m.toggle_pause()["paused"]
+    assert any(e["type"] == "status" and e.get("paused") for e in events)
+    m.stop(sid)
+    m.wait(sid)
+    assert m.detail(sid)["status"] == "naming"
+    pauses = m.session(sid).meta["pauses"]
+    assert len(pauses) == 2 and pauses[0]["seconds"] >= 0.3
+    with pytest.raises(Invalid, match="not recording"):
+        m.pause(sid)
+
+
+def test_stop_while_paused(m):
+    sid = m.start()["id"]
+    m.pause(sid)
+    m.stop(sid)
+    m.wait(sid)
+    assert m.detail(sid)["status"] == "naming" and not m.status()["paused"]
+
+
+class Ticks:
+    """Stands in for the ticker's stop event: n rounds, then stop."""
+
+    def __init__(self, n):
+        self.n = n
+
+    def wait(self, timeout=None):
+        self.n -= 1
+        return self.n < 0
+
+    def set(self):
+        self.n = 0
+
+
+def test_a_paused_microphone_is_not_reported_as_muted(m):
+    sid = m.start()["id"]
+    a = m.active
+    a.stop_ticker.set()  # stop the real ticker; run one by hand
+    m.pause(sid)
+    a.capture.mic.level = 0.0
+    a.stop_ticker = Ticks(20)
+    m._ticker(a)
+    assert a.mic_quiet == 0.0 and not m.status()["mic_silent"]
+    m.stop(sid)
+    m.wait(sid)

@@ -74,6 +74,26 @@ def cmd_stop(args) -> None:
     print("Recording stopped. Finishing the transcript…")
 
 
+def cmd_pause(args) -> None:
+    status = call("GET", "/status")
+    if not status["recording"]:
+        sys.exit("Aku is not recording.")
+    if status.get("paused"):
+        call("POST", f"/sessions/{status['session']}/resume")
+        print("Recording again.")
+    else:
+        call("POST", f"/sessions/{status['session']}/pause")
+        print("Paused. Nothing is recorded until you resume (aku resume, or aku pause again).")
+
+
+def cmd_resume(args) -> None:
+    status = call("GET", "/status")
+    if not status["recording"]:
+        sys.exit("Aku is not recording.")
+    call("POST", f"/sessions/{status['session']}/resume")
+    print("Recording again.")
+
+
 def cmd_status(args) -> None:
     s = call("GET", "/status")
     if args.json:
@@ -81,7 +101,8 @@ def cmd_status(args) -> None:
         return
     if s["recording"]:
         m, sec = divmod(int(s["elapsed"]), 60)
-        print(f"Recording for {m}:{sec:02d} (session {s['session']}), {s['pending']} chunk(s) waiting")
+        state = "Paused after" if s.get("paused") else "Recording for"
+        print(f"{state} {m}:{sec:02d} (session {s['session']}), {s['pending']} chunk(s) waiting")
     else:
         print("Not recording.")
     for sid, job in s["jobs"].items():
@@ -158,7 +179,7 @@ def cmd_record(args) -> None:
         scope = "none"  # an in-person interview: the microphone only
     sources = {"input": args.input, "output": args.output, "scope": scope, "apps": args.app or []}
     s = manager.start(sources, backend=args.backend, language=args.language, interview=args.interview,
-                      translate=False if args.as_spoken else None)
+                      translate=False if args.as_spoken else None, mic_speakers=args.mic_speakers or "auto")
     sid = s["id"]
     print(f"Recording (session {sid}). Press Ctrl+C to stop.\n")
     try:
@@ -388,6 +409,8 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("stop", help="stop recording")
     p.add_argument("--speakers", default="auto", help='"auto" or the number of other speakers')
     p.set_defaults(fn=cmd_stop)
+    sub.add_parser("pause", help="pause the recording, or resume it if it is paused (bind this to a hotkey)").set_defaults(fn=cmd_pause)
+    sub.add_parser("resume", help="carry on recording after a pause").set_defaults(fn=cmd_resume)
     p = sub.add_parser("status", help="what the service is doing")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_status)

@@ -35,6 +35,7 @@ class StartBody(BaseModel):
     language: str | None = None
     translate: bool | None = None  # with a language chosen: write other languages in it too (default: last choice)
     interview: bool = False  # several people at the microphone; scope may then be "none" (no computer audio)
+    mic_speakers: Any = "auto"  # interview mode: people at the microphone, you included, if known before starting
 
 
 class SpeakersBody(BaseModel):
@@ -172,7 +173,8 @@ def create_app(manager: Manager | None = None, port: int | None = None, tray: bo
             for key in ("input", "output"):  # explicit null means "default device"
                 if key in body.model_fields_set and getattr(body, key) is None:
                     sources[key] = None
-        return manager.start(sources, body.backend, body.vocab_sets, body.language, body.interview, body.translate)
+        return manager.start(sources, body.backend, body.vocab_sets, body.language, body.interview, body.translate,
+                             mic_speakers=body.mic_speakers)
 
     @app.post("/sessions/import")
     async def import_recording(
@@ -221,6 +223,14 @@ def create_app(manager: Manager | None = None, port: int | None = None, tray: bo
     @app.post("/sessions/{sid}/stop")
     def stop(sid: str, body: SpeakersBody | None = None):
         return manager.stop(sid, body.speakers if body else "auto", mic_speakers=body.mic_speakers if body else "auto")
+
+    @app.post("/sessions/{sid}/pause")
+    def pause(sid: str):
+        return manager.pause(sid)
+
+    @app.post("/sessions/{sid}/resume")
+    def resume(sid: str):
+        return manager.resume(sid)
 
     @app.post("/sessions/{sid}/live-speakers")
     def live_speakers(sid: str, body: SpeakersBody):

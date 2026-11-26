@@ -24,8 +24,10 @@ ITEM_PATH = "/StatusNotifierItem"
 MENU_PATH = "/MenuBar"
 ICON_IDLE = "audio-input-microphone-symbolic"
 ICON_RECORDING = "media-record-symbolic"
+ICON_PAUSED = "media-playback-pause-symbolic"
 
-TOGGLE, OPEN, QUIT = 1, 2, 4
+TOGGLE, OPEN, QUIT, PAUSE = 1, 2, 4, 5
+ITEMS = (TOGGLE, PAUSE, OPEN, 3, QUIT)
 
 
 class Menu(ServiceInterface):
@@ -37,6 +39,9 @@ class Menu(ServiceInterface):
     def _props(self, item: int) -> dict:
         if item == TOGGLE:
             return {"label": Variant("s", "Stop recording" if self.tray.recording else "Start recording")}
+        if item == PAUSE:
+            return {"label": Variant("s", "Resume recording" if self.tray.paused else "Pause recording"),
+                    "visible": Variant("b", self.tray.recording)}
         if item == OPEN:
             return {"label": Variant("s", "Open Aku")}
         if item == 3:
@@ -46,7 +51,7 @@ class Menu(ServiceInterface):
         return {"children-display": Variant("s", "submenu")}
 
     def _layout(self, item: int) -> list:
-        children = [Variant("(ia{sv}av)", self._layout(i)) for i in (TOGGLE, OPEN, 3, QUIT)] if item == 0 else []
+        children = [Variant("(ia{sv}av)", self._layout(i)) for i in ITEMS] if item == 0 else []
         return [item, self._props(item), children]
 
     @method()
@@ -55,7 +60,7 @@ class Menu(ServiceInterface):
 
     @method()
     def GetGroupProperties(self, ids: "ai", property_names: "as") -> "a(ia{sv})":
-        return [[i, self._props(i)] for i in (ids or [0, TOGGLE, OPEN, 3, QUIT])]
+        return [[i, self._props(i)] for i in (ids or [0, *ITEMS])]
 
     @method()
     def GetProperty(self, id: "i", name: "s") -> "v":
@@ -133,7 +138,9 @@ class Item(ServiceInterface):
 
     @dbus_property(access=PropertyAccess.READ)
     def IconName(self) -> "s":
-        return ICON_RECORDING if self.tray.recording else ICON_IDLE
+        if self.tray.recording:
+            return ICON_PAUSED if self.tray.paused else ICON_RECORDING
+        return ICON_IDLE
 
     @dbus_property(access=PropertyAccess.READ)
     def IconThemePath(self) -> "s":
@@ -149,7 +156,8 @@ class Item(ServiceInterface):
 
     @dbus_property(access=PropertyAccess.READ)
     def ToolTip(self) -> "(sa(iiay)ss)":
-        return ["", [], "Aku", "Recording" if self.tray.recording else "Not recording"]
+        state = ("Paused" if self.tray.paused else "Recording") if self.tray.recording else "Not recording"
+        return ["", [], "Aku", state]
 
     @dbus_property(access=PropertyAccess.READ)
     def ItemIsMenu(self) -> "b":
@@ -193,6 +201,7 @@ class Tray:
         self.manager = manager
         self.url = url
         self.recording = manager.active is not None
+        self.paused = bool(manager.active and manager.active.capture.paused)
         self.loop = asyncio.get_running_loop()
         self.item = Item(self)
         self.menu = Menu(self)
@@ -200,6 +209,8 @@ class Tray:
     def clicked(self, item: int) -> None:
         if item == TOGGLE:
             self.loop.run_in_executor(None, self._toggle)
+        elif item == PAUSE:
+            self.loop.run_in_executor(None, self._pause)
         elif item == OPEN:
             subprocess.Popen(["xdg-open", self.url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elif item == QUIT:
@@ -212,10 +223,17 @@ class Tray:
     def _toggle(self) -> None:
         self.manager.toggle_safely()
 
-    def refresh(self, recording: bool) -> None:
-        if recording == self.recording:
+    def _pause(self) -> None:
+        try:
+            self.manager.toggle_pause()
+        except Exception as e:  # noqa: BLE001 - e.g. the recording stopped a moment ago
+            self.manager.bus.emit("error", session=None, message=str(e))
+
+    def refresh(self, recording: bool, paused: bool = False) -> None:
+        paused = recording and paused
+        if (recording, paused) == (self.recording, self.paused):
             return
-        self.recording = recording
+        self.recording, self.paused = recording, paused
         self.item.NewIcon()
         self.item.NewToolTip()
         self.menu.revision += 1
@@ -239,7 +257,7 @@ async def run_tray(manager, url: str) -> None:
 
     def on_event(event: dict) -> None:
         if event.get("type") == "status":
-            tray.loop.call_soon_threadsafe(tray.refresh, bool(event.get("recording")))
+            tray.loop.call_soon_threadsafe(tray.refresh, bool(event.get("recording")), bool(event.get("paused")))
 
     unsubscribe = manager.bus.subscribe(on_event)
     try:

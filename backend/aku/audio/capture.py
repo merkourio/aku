@@ -4,6 +4,9 @@ Each track reads raw PCM from its own pw-record process. ClockedTrack keeps
 "sample position == session time": it pads silence when a stream starts late,
 stalls or drops out, and nudges out slow drift between the audio clock and
 the session clock.
+
+Pausing stops the session clock and drops what arrives meanwhile, so session
+time is recording time: the files, timestamps and duration leave the pauses out.
 """
 
 from __future__ import annotations
@@ -37,6 +40,47 @@ STALL_KEEP = int(0.25 * SR)  # stay this far behind the clock while padding a st
 Listener = Callable[[np.ndarray, int], None]  # (mono int16 samples, start sample)
 
 
+class SessionClock:
+    """Recording time: a monotonic clock that stands still while the recording is paused."""
+
+    def __init__(self, base: Callable[[], float] = time.monotonic):
+        self.base = base
+        self.paused_total = 0.0
+        self._paused_at: float | None = None
+        self._lock = threading.Lock()
+
+    def __call__(self) -> float:
+        with self._lock:
+            return (self.base() if self._paused_at is None else self._paused_at) - self.paused_total
+
+    @property
+    def paused(self) -> bool:
+        return self._paused_at is not None
+
+    def paused_for(self) -> float:
+        """How long the current pause has lasted (0 when running)."""
+        with self._lock:
+            return 0.0 if self._paused_at is None else self.base() - self._paused_at
+
+    def pause(self) -> bool:
+        """Stop the clock. False if it was already paused."""
+        with self._lock:
+            if self._paused_at is not None:
+                return False
+            self._paused_at = self.base()
+            return True
+
+    def resume(self) -> float | None:
+        """Start the clock again where it stopped. Returns how long it was paused, or None if it was running."""
+        with self._lock:
+            if self._paused_at is None:
+                return None
+            length = self.base() - self._paused_at
+            self.paused_total += length
+            self._paused_at = None
+            return length
+
+
 class ClockedTrack:
     def __init__(self, path: Path, t0: float, clock: Callable[[], float] = time.monotonic):
         self.wav = WavWriter(path, SR)
@@ -44,6 +88,8 @@ class ClockedTrack:
         self.clock = clock
         self.written = 0
         self.listeners: list[Listener] = []
+        self.on_pause: list[Callable[[], None]] = []  # e.g. the chunker: close the open chunk at the pause
+        self.paused = False
         self.padded = 0  # samples of silence inserted
         self.dropped = 0  # samples removed (audio clock ran fast)
         self.level = 0.0  # recent peak, 0..1
@@ -86,10 +132,32 @@ class ClockedTrack:
         self._win_start = now
         self._win_len = length
 
+    def pause(self) -> None:
+        """Drop audio until resume(). What was said up to here is closed off for transcription."""
+        with self._lock:
+            if self._closed or self.paused:
+                return
+            self.paused = True
+            self.level = 0.0
+            for fn in list(self.on_pause):
+                try:
+                    fn()
+                except Exception:  # noqa: BLE001 - the recording itself must not fail over this
+                    log.exception("%s: a pause hook failed", self.wav.path.name)
+            try:
+                self.wav.flush()
+            except OSError as e:
+                self._fail(e)
+
+    def resume(self) -> None:
+        with self._lock:
+            self.paused = False
+            self._resync = True  # the session clock stood still: re-anchor on the next block
+
     def feed(self, pcm: np.ndarray, now: float | None = None) -> None:
         """A block of mono samples that arrived at `now`."""
         with self._lock:
-            if self._closed or len(pcm) == 0:
+            if self._closed or self.paused or len(pcm) == 0:
                 return
             try:
                 self._feed(pcm, self.clock() if now is None else now)
@@ -127,7 +195,7 @@ class ClockedTrack:
     def tick(self, now: float | None = None) -> None:
         """Called while no data arrives: keep the timeline moving with silence."""
         with self._lock:
-            if self._closed:
+            if self._closed or self.paused:
                 return
             now = self.clock() if now is None else now
             deficit = int((now - self.t0) * SR) - self.written
@@ -294,12 +362,14 @@ class AppLinker(threading.Thread):
 class Capture:
     """Mic + system tracks for one session."""
 
-    def __init__(self, session_dir: Path, sources: dict, tag: str):
+    def __init__(self, session_dir: Path, sources: dict, tag: str, clock: SessionClock | None = None):
         self.dir = Path(session_dir)
         self.sources = sources
-        self.t0 = time.monotonic()
-        self.mic = ClockedTrack(self.dir / "mic.wav", self.t0)
-        self.system = ClockedTrack(self.dir / "system.wav", self.t0)
+        self.clock = clock or SessionClock()
+        self.t0 = self.clock()
+        self.mic = ClockedTrack(self.dir / "mic.wav", self.t0, self.clock)
+        self.system = ClockedTrack(self.dir / "system.wav", self.t0, self.clock)
+        self.pauses: list[dict] = []  # {"at": recording seconds, "seconds": how long}
         scope_apps = sources.get("scope") == "apps" and sources.get("apps")
         silent = sources.get("scope") == "none"  # interview without computer audio: nothing is linked in
         self.warnings: list[str] = []
@@ -341,11 +411,38 @@ class Capture:
             self.linker.start()
 
     def elapsed(self) -> float:
-        return (self.stopped_at or time.monotonic()) - self.t0
+        """Recording time so far, pauses left out."""
+        return (self.clock() if self.stopped_at is None else self.stopped_at) - self.t0
+
+    @property
+    def paused(self) -> bool:
+        return self.clock.paused
+
+    def pause(self) -> bool:
+        """Stop recording until resume(); the streams stay open so resuming is instant. False if already paused."""
+        if self.stopped_at is not None or self.paused:
+            return False
+        for t in (self.mic, self.system):
+            t.pause()  # first, so no block lands on the stopped clock
+        self.clock.pause()
+        self.pauses.append({"at": round(self.elapsed(), 2), "seconds": None})
+        return True
+
+    def resume(self) -> bool:
+        """False if it was not paused."""
+        length = self.clock.resume()
+        if length is None:
+            return False
+        for t in (self.mic, self.system):
+            t.resume()
+        self.pauses[-1]["seconds"] = round(length, 2)
+        return True
 
     def stop(self) -> float:
-        """Stop both streams; returns the session duration in seconds."""
-        self.stopped_at = time.monotonic()
+        """Stop both streams; returns the session duration in seconds (pauses left out)."""
+        if self.paused and self.pauses and self.pauses[-1]["seconds"] is None:
+            self.pauses[-1]["seconds"] = round(self.clock.paused_for(), 2)
+        self.stopped_at = self.clock()
         for t in (self.mic, self.system):
             t.finish(self.stopped_at)  # blocks arriving after this moment are ignored
         if self.linker:

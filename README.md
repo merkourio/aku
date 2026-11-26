@@ -63,6 +63,7 @@ prepares local artifacts only; publishing requires a separate explicit step.
 2. On **Record**, pick your microphone and what to capture from the computer: everything on an output device, or only specific apps (for example Teams). Pick the language spoken, or **Automatic**. Aku remembers these choices.
 3. Press **Start recording**. Lines appear a few seconds after someone speaks.
 4. While it records, the other side's lines are labelled Speaker 1, Speaker 2, … as Aku tells the voices apart. If it gets the number wrong, set **Other speakers so far**; change it again when someone joins. Leave it on **Detect** otherwise.
+   **Pause** stops recording for a while (an off-the-record moment, a break); **Resume** carries on in the same transcript. Nothing is recorded while paused, and the pause is left out of the audio, the timestamps and the duration.
 5. Aku separates the speakers. Play each clip, type a name, and tick **Remember this voice** if you want the name suggested next time.
 6. Give the transcript a title, check the folder, and press **Finalise and save Markdown**.
 
@@ -102,7 +103,7 @@ Use one or the other, not both on the same key.
 
 ### Tray icon
 
-The tray icon shows whether Aku is recording and has Start/Stop and Open. KDE shows it out of the box. GNOME needs the "AppIndicator and KStatusNotifierItem Support" extension.
+The tray icon shows whether Aku is recording or paused, and has Start/Stop, Pause/Resume and Open. KDE shows it out of the box. GNOME needs the "AppIndicator and KStatusNotifierItem Support" extension.
 
 ### Fixing a misheard word
 
@@ -150,6 +151,8 @@ The audio is written to disk continuously. On the next start the session shows a
 ```
 aku open            open the UI (starts the service if needed)
 aku toggle          start with the last settings, or stop
+aku pause           pause the recording, or resume it if paused (bind it to a second key)
+aku resume          carry on recording after a pause
 aku status          what Aku is doing
 aku devices         microphones, outputs and apps playing audio
 aku record          the whole flow in the terminal, without the service (--interview for interview mode)
@@ -177,6 +180,7 @@ cd backend
 uv run pytest                                  # unit tests
 uv run python ../scripts/make_test_audio.py    # once: builds test recordings in ~/.cache/aku-test
 uv run python ../scripts/check_capture.py      # both tracks match the wall clock, also when an app drops out
+uv run python ../scripts/check_pause.py        # a pause is left out and both tracks stay aligned after resuming
 uv run python ../scripts/check_live.py         # record, live transcript, speakers, Markdown on a simulated call
 uv run python ../scripts/check_live.py --long  # 10 minutes of back-to-back speech
 uv run python ../scripts/check_interview.py    # interview mode: 10 minutes, three people at one microphone

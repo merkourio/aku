@@ -32,7 +32,9 @@ export interface JobInfo {
 export interface Status {
   recording: boolean
   session: string | null
-  elapsed: number
+  elapsed: number // recording time, pauses left out
+  paused?: boolean
+  paused_for?: number // seconds the current pause has lasted
   levels: Record<string, number>
   pending: number
   capture_errors: Record<string, string>

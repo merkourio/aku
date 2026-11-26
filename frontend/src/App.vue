@@ -16,13 +16,13 @@ onMounted(() => {
     <nav class="side">
       <div class="brand"><img src="/favicon.svg" alt="" /> Aku</div>
       <RouterLink class="nav" to="/" exact-active-class="router-link-active" active-class="">
-        <span v-if="aku.status.recording" class="dot rec" />Record
+        <span v-if="aku.status.recording" class="dot" :class="aku.status.paused ? 'paused' : 'rec'" />Record
       </RouterLink>
       <RouterLink class="nav" to="/sessions">Transcripts</RouterLink>
       <RouterLink class="nav" to="/settings">Settings</RouterLink>
       <div class="foot">
         <template v-if="!aku.connected"><span class="dot" />Service not reachable</template>
-        <template v-else-if="aku.status.recording"><span class="dot rec" />{{ clock(aku.status.elapsed) }}</template>
+        <template v-else-if="aku.status.recording"><span class="dot" :class="aku.status.paused ? 'paused' : 'rec'" />{{ aku.status.paused ? 'Paused ' : '' }}{{ clock(aku.status.elapsed) }}</template>
         <template v-else><span class="dot ok" />Ready</template>
       </div>
     </nav>

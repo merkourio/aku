@@ -63,11 +63,13 @@ export const api = {
   devices: () => req<Devices>('GET', '/devices'),
   sessions: () => req<SessionSummary[]>('GET', '/sessions'),
   session: (id: string) => req<SessionDetail>('GET', `/sessions/${enc(id)}`),
-  start: (body: Partial<Sources> & { backend?: string; vocab_sets?: string[]; language?: string; translate?: boolean; interview?: boolean }) =>
+  start: (body: Partial<Sources> & { backend?: string; vocab_sets?: string[]; language?: string; translate?: boolean; interview?: boolean; mic_speakers?: number | 'auto' }) =>
     req<SessionSummary>('POST', '/sessions', body),
   importRecording: upload,
   stop: (id: string, speakers: number | 'auto', mic_speakers: number | 'auto' = 'auto') =>
     req<SessionSummary>('POST', `/sessions/${enc(id)}/stop`, { speakers, mic_speakers }),
+  pause: (id: string) => req<Status>('POST', `/sessions/${enc(id)}/pause`),
+  resume: (id: string) => req<Status>('POST', `/sessions/${enc(id)}/resume`),
   liveSpeakers: (id: string, speakers: number | 'auto', track: Track = 'system') =>
     req<Status>('POST', `/sessions/${enc(id)}/live-speakers`, { speakers, track }),
   diarize: (id: string, speakers: number | 'auto', track: Track = 'system') =>

@@ -65,6 +65,7 @@ a { color: inherit; }
 .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--muted); margin-right: 6px; }
 .dot.rec { background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
 .dot.ok { background: var(--ok); }
+.dot.paused { background: var(--muted); animation: none; }
 @keyframes pulse { 50% { opacity: 0.35; } }
 
 .main { overflow-y: auto; }

@@ -187,6 +187,8 @@ class Manager:
             "recording": a is not None,
             "session": a.session.id if a else None,
             "elapsed": round(a.capture.elapsed(), 1) if a else 0,
+            "paused": bool(a and a.capture.paused),
+            "paused_for": round(a.capture.clock.paused_for(), 1) if a and a.capture.paused else 0,
             "levels": {n: round(t.level, 3) for n, t in a.capture.tracks.items()} if a else {},
             "pending": a.transcriber.pending if a else 0,
             "capture_errors": a.capture.errors() if a else {},
@@ -284,9 +286,13 @@ class Manager:
         language: str | None = None,
         interview: bool = False,
         translate: bool | None = None,
+        mic_speakers="auto",
     ) -> dict:
         """interview: several people share the microphone, so it gets speaker separation too.
         It is never remembered: the hotkey and the next recording start as a normal call again.
+
+        mic_speakers (interview mode): how many people are at the microphone, the owner included, when known
+        in advance. It holds from the first second, as if set during the recording.
 
         translate (remembered): with a language chosen, speech in another language is written in the
         chosen language too. Off keeps it as spoken.
@@ -304,13 +310,14 @@ class Manager:
             sets = settings["active_vocab_sets"] if vocab_sets is None else list(vocab_sets)
             language = parse_language(language or settings["language"])
             translate = bool(settings["translate"] if translate is None else translate)
+            mic_count = parse_speakers(mic_speakers) if interview else None
             free = config.free_bytes(config.sessions_dir())
             if free < START_MIN_FREE:
                 raise Invalid(f"Only {free // (1024 * 1024)} MB of disk space left. Free some space before recording.")
             be = self.make_backend(kind)
             session = new_session()
             try:
-                active = self._begin(session, settings, sources, kind, be, sets, language, interview, translate)
+                active = self._begin(session, settings, sources, kind, be, sets, language, interview, translate, mic_count)
             except Exception:
                 # nothing was recorded: do not leave an empty "interrupted" session behind
                 log.exception("could not start recording; removing session %s", session.id)
@@ -330,7 +337,7 @@ class Manager:
 
     def _begin(
         self, session: Session, settings: dict, sources: dict, kind: str, be: Backend, sets: list[str], language: str,
-        interview: bool = False, translate: bool = True,
+        interview: bool = False, translate: bool = True, mic_count: int | None = None,
     ) -> Active:
         """Everything between "session folder exists" and "audio is flowing". Called with the lock held."""
         user = settings["user_name"] or "Me"
@@ -352,7 +359,9 @@ class Manager:
             on_error=lambda msg: self.bus.emit("error", session=session.id, message=msg),
         )
         for name, track in capture.tracks.items():
-            track.listeners.append(transcriber.chunker(name).feed)
+            chunker = transcriber.chunker(name)
+            track.listeners.append(chunker.feed)
+            track.on_pause.append(chunker.flush)  # what was said before a pause is transcribed right away
         rules = vocab.compile_rules()
         view = self._views[session.id] = LiveView(user, rules)
         active = Active(session, capture, transcriber, be, rules, user, view,
@@ -368,6 +377,10 @@ class Manager:
                     worker=worker, prefix="M" if track == "mic" else "S",
                     owner=voiceprints.me_vector(BASIC_SPACE) if track == "mic" else None,
                 )
+        if mic_count:
+            active.live_count["mic"] = mic_count
+            if "mic" in active.live:
+                active.live["mic"].set_speakers(mic_count)
         self.active = active
         capture.start()
         for msg in capture.warnings:
@@ -384,7 +397,8 @@ class Manager:
         ticks = 0
         while not active.stop_ticker.wait(0.5):
             # a muted microphone delivers exact zeros; a live one always has some noise
-            active.mic_quiet = active.mic_quiet + 0.5 if active.capture.mic.level == 0.0 else 0.0
+            quiet = active.capture.mic.level == 0.0 and not active.capture.paused
+            active.mic_quiet = active.mic_quiet + 0.5 if quiet else 0.0
             self.bus.emit("status", **self.status())
             ticks += 1
             problem = active.capture.failed
@@ -452,6 +466,44 @@ class Manager:
         self.bus.emit("status", **self.status())
         return self.status()
 
+    def _recording(self, sid: str | None) -> Active:
+        a = self.active
+        if a is None or (sid and sid != a.session.id):
+            raise Invalid("That session is not recording.")
+        return a
+
+    def pause(self, sid: str | None = None) -> dict:
+        """Stop recording for a while; resume() carries on in the same session.
+
+        Nothing is written while paused, so the audio, timestamps and duration leave the pause out.
+        Pausing an already paused recording does nothing.
+        """
+        with self._lock:
+            a = self._recording(sid)
+            changed = a.capture.pause()
+        if changed:
+            a.session.update(pauses=a.capture.pauses)
+            log.info("recording %s paused at %.0fs", a.session.id, a.capture.elapsed())
+            self._notify("Aku paused the recording", "Nothing is recorded until you resume.")
+            self.bus.emit("status", **self.status())
+        return self.status()
+
+    def resume(self, sid: str | None = None) -> dict:
+        """Carry on recording after pause(). Resuming a recording that runs does nothing."""
+        with self._lock:
+            a = self._recording(sid)
+            changed = a.capture.resume()
+        if changed:
+            a.session.update(pauses=a.capture.pauses)
+            log.info("recording %s resumed after a %.0fs pause", a.session.id, a.capture.pauses[-1]["seconds"])
+            self._notify("Aku is recording again")
+            self.bus.emit("status", **self.status())
+        return self.status()
+
+    def toggle_pause(self, sid: str | None = None) -> dict:
+        a = self._recording(sid)
+        return self.resume(sid) if a.capture.paused else self.pause(sid)
+
     def stop(self, sid: str | None = None, speakers="auto", note: str | None = None, mic_speakers="auto") -> dict:
         """note: something the user should still see on the finished session (why it ended early).
 
@@ -471,7 +523,7 @@ class Manager:
         a.stop_ticker.set()
         duration = a.capture.stop()
         a.session.update(status="processing", duration=round(duration, 2), speakers_requested=count or "auto",
-                         mic_speakers_requested=mic_count or "auto")
+                         mic_speakers_requested=mic_count or "auto", pauses=a.capture.pauses)
         log.info("recording %s stopped after %.0fs", a.session.id, duration)
         if note is None:
             self._notify("Aku stopped recording", "Finishing the transcript…")
@@ -1118,7 +1170,7 @@ class Manager:
             self._views.pop(a.session.id, None)
             a.stop_ticker.set()
             duration = a.capture.stop()
-            a.session.update(status="interrupted", duration=round(duration, 2))
+            a.session.update(status="interrupted", duration=round(duration, 2), pauses=a.capture.pauses)
             log.warning("Aku is quitting during recording %s; it can be recovered on the next start", a.session.id)
             self.active = None
             try:

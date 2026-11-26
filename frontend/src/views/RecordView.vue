@@ -95,8 +95,19 @@ async function start() {
   busy.value = true
   const chosen: Sources = micOnly.value ? { ...sources.value, scope: 'none' } : sources.value
   await aku.run(() =>
-    api.start({ ...chosen, backend: backend.value, vocab_sets: activeSets.value, language: language.value, translate: translate.value, interview: interview.value }),
+    api.start({
+      ...chosen, backend: backend.value, vocab_sets: activeSets.value, language: language.value, translate: translate.value,
+      interview: interview.value, mic_speakers: interview.value ? micSpeakers.value : 'auto',
+    }),
   )
+  busy.value = false
+}
+
+async function pauseOrResume() {
+  const id = sid.value
+  if (!id) return
+  busy.value = true
+  await aku.run(() => (aku.status.paused ? api.resume(id) : api.pause(id)))
   busy.value = false
 }
 
@@ -164,6 +175,13 @@ function level(track: string): string {
             Aku does not know your voice yet, so you will pick yourself among the speakers afterwards.
             <RouterLink to="/settings">Record your voice once in Settings</RouterLink> and it labels you by itself.
           </p>
+          <label class="field" style="flex-direction: row; align-items: center; gap: 8px">
+            People at the microphone, you included
+            <select v-model="micSpeakers" style="width: auto">
+              <option value="auto">Detect</option>
+              <option v-for="n in 8" :key="n" :value="n">{{ n }}</option>
+            </select>
+          </label>
           <label class="check">
             <input v-model="computerAudio" type="checkbox" /> Also record the computer's audio (someone joins by call)
           </label>
@@ -265,8 +283,12 @@ function level(track: string): string {
     <template v-else>
       <div class="row spread">
         <div>
-          <h1><span class="dot rec" />Recording {{ clock(aku.status.elapsed) }}</h1>
-          <p v-if="aku.status.download" class="muted small">
+          <h1 v-if="aku.status.paused"><span class="dot paused" />Paused at {{ clock(aku.status.elapsed) }}</h1>
+          <h1 v-else><span class="dot rec" />Recording {{ clock(aku.status.elapsed) }}</h1>
+          <p v-if="aku.status.paused" class="small" style="color: var(--warn)">
+            Nothing is recorded until you resume ({{ clock(aku.status.paused_for ?? 0) }} so far). The pause is left out of the transcript.
+          </p>
+          <p v-else-if="aku.status.download" class="muted small">
             Downloading the {{ aku.status.download.model }} model (first time only): {{ Math.round(aku.status.download.progress * 100) }}%.
             Recording continues; the transcript catches up afterwards.
           </p>
@@ -295,6 +317,7 @@ function level(track: string): string {
               <option v-for="n in 8" :key="n" :value="n">{{ n }}</option>
             </select>
           </label>
+          <button :disabled="busy" @click="pauseOrResume">{{ aku.status.paused ? '▶ Resume' : '❚❚ Pause' }}</button>
           <button class="primary" :disabled="busy" @click="stop">■ Stop</button>
         </div>
       </div>

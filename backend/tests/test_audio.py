@@ -131,3 +131,78 @@ def test_wanted_links_only_for_chosen_apps_and_only_missing():
     assert pipewire.wanted_links(g, "aku-system-1", ["teams-for-linux"]) == [(32, 52)]  # FL already linked
     assert sorted(pipewire.wanted_links(g, "aku-system-1", ["Spotify"])) == [(41, 51), (41, 52)]  # mono to both
     assert pipewire.wanted_links(g, "aku-system-1", []) == []
+
+
+# -- pause ------------------------------------------------------------------------------
+
+
+def test_session_clock_stands_still_while_paused():
+    from aku.audio.capture import SessionClock
+
+    base = FakeClock()
+    c = SessionClock(base)
+    base.t += 5
+    assert c() == 105.0 and c.resume() is None
+    assert c.pause() and not c.pause()
+    base.t += 60
+    assert c() == 105.0 and c.paused_for() == 60.0
+    assert c.resume() == 60.0
+    base.t += 2
+    assert c() == 107.0 and not c.paused
+
+
+def test_a_paused_track_leaves_the_pause_out(tmp_path):
+    from aku.audio.capture import SessionClock
+
+    base = FakeClock()
+    clock = SessionClock(base)
+    t = ClockedTrack(tmp_path / "t.wav", clock(), clock)
+    got, closed = [], []
+    t.listeners.append(lambda pcm, start: got.append((start, pcm.copy())))
+    t.on_pause.append(lambda: closed.append(t.written))
+    for _ in range(40):
+        base.t += 1024 / SR
+        t.feed(block(1024), clock())
+    t.pause()
+    clock.pause()
+    assert closed and t.level == 0.0  # the chunker gets to close what was said before the pause
+    before = t.written
+    for _ in range(40):  # 10 s of pause: the reader keeps reading and ticking, nothing is kept
+        base.t += 0.25
+        t.feed(block(1024, 3000), clock())
+        t.tick()
+    assert t.written == before
+    clock.resume()
+    t.resume()
+    for _ in range(40):
+        base.t += 1024 / SR
+        t.feed(block(1024, 2000), clock())
+    t.finish(clock())
+    # the file is as long as the time recorded, not the time that passed
+    assert abs(t.written - 80 * 1024) < 0.1 * SR
+    assert all(3000 not in pcm for _, pcm in got)
+    pos = 0
+    for start, pcm in got:  # one unbroken timeline for the transcriber
+        assert start == pos
+        pos += len(pcm)
+
+
+def test_capture_pause_and_resume(tmp_path):
+    from aku.audio.capture import Capture, SessionClock
+
+    base = FakeClock()
+    cap = Capture(tmp_path, {"input": None, "output": None, "scope": "all", "apps": []}, "x", clock=SessionClock(base))
+    base.t += 30
+    assert not cap.resume()
+    assert cap.pause() and cap.paused and not cap.pause()
+    base.t += 90
+    assert cap.elapsed() == 30.0
+    assert cap.resume() and not cap.paused
+    base.t += 10
+    assert cap.pause()
+    base.t += 5
+    for stream in (cap.mic_stream, cap.system_stream):  # never started in this test
+        stream.join = lambda timeout=None: None
+    assert cap.stop() == 40.0  # stopping while paused
+    assert cap.pauses == [{"at": 30.0, "seconds": 90.0}, {"at": 40.0, "seconds": 5.0}]
+    assert not cap.pause()
